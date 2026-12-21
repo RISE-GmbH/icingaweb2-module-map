@@ -2,6 +2,16 @@
 
 namespace Icinga\Module\Map\Controllers;
 
+use GuzzleHttp\Psr7\ServerRequest;
+use Icinga\Module\Icingadb\Common\Database;
+use Icinga\Module\Icingadb\Common\Links;
+use Icinga\Module\Icingadb\Model\Host;
+use Icinga\Module\Icingadb\Model\HoststateSummary;
+use Icinga\Module\Icingadb\Redis\VolatileStateResults;
+use Icinga\Module\Icingadb\Util\FeatureStatus;
+use Icinga\Module\Icingadb\Web\Control\SearchBar\ObjectSuggestions;
+use Icinga\Module\Icingadb\Web\Control\ViewModeSwitcher;
+use Icinga\Module\Icingadb\Web\Controller;
 use Icinga\Module\Map\Common\ModuleConfig;
 use Icinga\Module\Map\ProvidedHook\Icingadb\IcingadbSupport;
 
@@ -11,10 +21,16 @@ use Icinga\Util\Json;
 
 use ipl\Html\Attributes;
 use ipl\Html\HtmlElement;
-use ipl\Web\Compat\CompatController;
+use ipl\Orm\Query;
+use ipl\Stdlib\Filter;
+use ipl\Stdlib\Filter\Chain;
+use ipl\Stdlib\Filter\Condition;
+use ipl\Web\Control\LimitControl;
+use ipl\Web\Control\SortControl;
 
-class IndexController extends CompatController
+class IndexController extends Controller
 {
+    use Database;
     /**
      * indexAction returns the main HTML element for the Map module.
      * This HTML element is then associated with Leaflet by the JavaScript section of this module.
@@ -38,6 +54,8 @@ class IndexController extends CompatController
                 throw new FilterException("Could not find stored map with name = " . $map);
             }
         }
+
+        $this->addTitleTab(t('Map'));
 
         $defaults = ModuleConfig::DEFAULTS;
         $defaults['disable_cluster_at_zoom'] = null;
@@ -135,6 +153,42 @@ class IndexController extends CompatController
             'id' => 'map-' . $id,
             'class' => 'map' . ($this->view->compact ? ' compact' : '')
         ])));
+
+        $db = $this->getDb();
+
+
+
+        $this->params->remove("showHost");
+        $this->params->remove("default_long");
+        $this->params->remove("default_lat");
+        $this->params->remove("default_zoom");
+
+        $hosts = Host::on($db)->with(['state', 'icon_image', 'state.last_comment']);
+        $hosts->getWith()['host.state']->setJoinType('INNER');
+        $hosts->setResultSetClass(VolatileStateResults::class);
+        $this->handleSearchRequest($hosts, ['address', 'address6']);
+
+        $searchBar = $this->createSearchBar($hosts);
+
+        if ($searchBar->hasBeenSent() && !$searchBar->isValid()) {
+            if ($searchBar->hasBeenSubmitted()) {
+                $filter = $this->getFilter();
+            } else {
+                $this->addControl($searchBar);
+                $this->sendMultipartUpdate();
+                return;
+            }
+        } else {
+            $filter = $searchBar->getFilter();
+        }
+
+        $this->filter($hosts, $filter);
+
+        $this->addControl($searchBar);
+        if (!$searchBar->hasBeenSubmitted() && $searchBar->hasBeenSent()) {
+            $this->sendMultipartUpdate();
+        }
+
     }
 
     private function filterArray(array $array, string $pattern): array
@@ -142,4 +196,60 @@ class IndexController extends CompatController
         $matches = preg_grep($pattern, array_keys($array));
         return array_intersect_key($array, array_flip($matches));
     }
+
+    public function completeAction()
+    {
+        $suggestions = new ObjectSuggestions();
+        $suggestions->setModel(Host::class);
+        $suggestions->forRequest(ServerRequest::fromGlobals());
+        $this->getDocument()->add($suggestions);
+    }
+
+    public function searchEditorAction()
+    {
+        $editor = $this->createSearchEditor(Host::on($this->getDb()), [
+            LimitControl::DEFAULT_LIMIT_PARAM,
+            SortControl::DEFAULT_SORT_PARAM,
+            ViewModeSwitcher::DEFAULT_VIEW_MODE_PARAM,
+            'columns'
+        ]);
+
+        $this->getDocument()->add($editor);
+        $this->setTitle(t('Adjust Filter'));
+    }
+
+    protected function fetchCommandTargets(): Query
+    {
+        $db = $this->getDb();
+
+        $hosts = Host::on($db)->with('state');
+        $hosts->setResultSetClass(VolatileStateResults::class);
+
+        switch ($this->getRequest()->getActionName()) {
+            case 'acknowledge':
+                $hosts->filter(Filter::equal('state.is_problem', 'y'))
+                    ->filter(Filter::equal('state.is_acknowledged', 'n'));
+
+                break;
+        }
+
+        $this->filter($hosts);
+
+        return $hosts;
+    }
+
+    protected function getCommandTargetsUrl()
+    {
+        return Links::hostsDetails()->setFilter($this->getFilter());
+    }
+
+    protected function getFeatureStatus()
+    {
+        $summary = HoststateSummary::on($this->getDb());
+        $this->filter($summary);
+
+        return new FeatureStatus('host', $summary->first());
+    }
+
+
 }
